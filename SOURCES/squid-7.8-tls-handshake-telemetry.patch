@@ -1,0 +1,755 @@
+--- a/src/SquidConfig.h	2026-12-28 14:48:57
++++ b/src/SquidConfig.h	2026-12-28 15:19:33
+@@ -284,6 +284,7 @@
+         int buffered_logs;
+         int common_log;
+         int log_mime_hdrs;
++        int tls_handshake_parse;
+         int mem_pools;
+         int test_reachability;
+         int half_closed_clients;
+--- a/src/cf.data.pre	2026-12-28 14:48:57
++++ b/src/cf.data.pre	2026-12-28 15:19:33
+@@ -5761,6 +5761,35 @@
+ 	Requires Squid built with OpenSSL support.
+ DOC_END
+ 
++NAME: tls_handshake_parse
++COMMENT: on|off
++TYPE: onoff
++LOC: Config.onoff.tls_handshake_parse
++DEFAULT: off
++DOC_START
++	When on, Squid reads the TLS ClientHello and ServerHello that pass
++	through CONNECT tunnels (and the TLS sessions Squid itself opens to
++	servers) and adds two annotations that access logs can record with
++	%{tls_hs}note and %{tls_offer}note.
++
++	tls_hs is added once per connection:
++		v=0304;c=1302;g=11ec;pq=1;hrr=0;r=0;o=ok;fp=1a2b3c4d5e6f
++	v, c and g are the negotiated version, cipher and key exchange group
++	as hex IANA codes ("-" when unknown). pq=1 means a post-quantum or
++	hybrid group. hrr=1 means the server sent a HelloRetryRequest. r=1
++	means a resumed session. o is the outcome: ok, not_tls, alert_srv:N,
++	alert_cli:N, srv_eof, cli_eof, srv_rst, cli_rst, timeout, cli_bad,
++	srv_bad, cli_capped or srv_capped. fp is a fingerprint of the client
++	offer (fp=squid when Squid built the handshake).
++
++	tls_offer is the full client offer (versions, ciphers, groups and
++	key share groups), added only the first time a worker sees a given
++	fingerprint in an hour.
++
++	Only handshake headers are read. Payload bytes are never inspected,
++	and the parser stops at the end of the server hello.
++DOC_END
++
+ 
+ COMMENT_START
+  OPTIONS FOR TROUBLESHOOTING
+--- a/src/security/HandshakeTap.h	1970-01-01 05:30:00
++++ b/src/security/HandshakeTap.h	2026-12-28 14:51:52
+@@ -0,0 +1,490 @@
++/*
++ * Copyright (C) 1996-2026 The Squid Software Foundation and contributors
++ *
++ * Squid software is distributed under GPLv2+ license and includes
++ * contributions from numerous individuals and organizations.
++ * Please see the COPYING and CONTRIBUTORS files for details.
++ */
++
++#ifndef SQUID_SRC_SECURITY_HANDSHAKETAP_H
++#define SQUID_SRC_SECURITY_HANDSHAKETAP_H
++
++// Passive TLS handshake telemetry for tunnelled bytes (tls_handshake_parse).
++//
++// HandshakeTap watches the first bytes each side of a tunnel sends, parses the
++// ClientHello and the server's hello flight, and produces two compact log values:
++//   tls_hs    v=0304;c=1302;g=11ec;pq=1;hrr=0;r=0;o=ok;fp=a3f9c27e01bd
++//   tls_offer v=0304.0303;c=1302.1301;g=11ec.001d;ks=11ec.001d  (only for a new fp)
++// It only reads: the tunnelled bytes are never changed or delayed. Each side
++// looks at a bounded number of bytes; any malformed input ends parsing.
++// This header has no Squid dependencies so that it can be tested on its own.
++
++#include <algorithm>
++#include <cstddef>
++#include <cstdint>
++#include <ctime>
++#include <string>
++#include <unordered_map>
++#include <vector>
++
++namespace Security
++{
++
++class HandshakeTap
++{
++public:
++    /// the most bytes we look at per side before giving up; the server side
++    /// may need to pass a TLS 1.2 certificate chain, which is skipped, not buffered
++    static constexpr size_t MaxClientBytes = 16 * 1024;
++    static constexpr size_t MaxServerBytes = 64 * 1024;
++
++    /// Feeds bytes that one side sent. Cheap no-op after the result is ready.
++    void noteBytes(bool fromClient, const char *buf, size_t len) {
++        if (ready_ || !len)
++            return;
++        if (!started_) {
++            started_ = true;
++            // only a client that speaks first with a TLS handshake record is parsed
++            if (!fromClient || static_cast<uint8_t>(buf[0]) != 0x16) {
++                finish("not_tls");
++                return;
++            }
++        }
++        Side &side = fromClient ? cli_ : srv_;
++        if (side.done)
++            return;
++        feed(side, fromClient, reinterpret_cast<const uint8_t *>(buf), len);
++    }
++
++    /// The tunnel side ended or failed before the server hello was complete.
++    /// \param what e.g., "srv_eof", "cli_rst", "timeout"
++    void noteEnd(const char *what) {
++        if (!ready_)
++            finish(what);
++    }
++
++    /// whether the log values are ready
++    bool ready() const { return ready_; }
++
++    /// \returns the tls_hs value; valid when ready()
++    const std::string &summary() const { return summary_; }
++
++    /// \returns the tls_offer value when this client offer was not logged by
++    /// this process within the last hour, or an empty string; valid when ready()
++    std::string offerIfNew(time_t now) const {
++        if (!clientParsed_ || offer_.empty())
++            return std::string();
++        auto &seen = SeenOffers();
++        if (seen.size() >= MaxSeenOffers)
++            seen.clear(); // a simple bound; at worst we log some offers again
++        const auto it = seen.find(fingerprint_);
++        if (it != seen.end() && now - it->second < 3600)
++            return std::string();
++        seen[fingerprint_] = now;
++        return offer_;
++    }
++
++    /// whether a TLS group code is a post-quantum (ML-KEM) or hybrid group
++    static bool IsPqGroup(uint16_t g) {
++        return (g >= 0x11eb && g <= 0x11ed) || // SecP256r1MLKEM768, X25519MLKEM768, SecP384r1MLKEM1024
++               (g >= 0x0200 && g <= 0x0202) || // MLKEM512, MLKEM768, MLKEM1024
++               g == 0x6399; // X25519Kyber768Draft00
++    }
++
++    /// whether a code is a GREASE value (RFC 8701)
++    static bool IsGrease(uint16_t v) { return (v & 0x0f0f) == 0x0a0a && (v >> 8) == (v & 0xff); }
++
++    /// four lowercase hex digits
++    static void AppendHex16(std::string &out, uint16_t v) {
++        static const char digits[] = "0123456789abcdef";
++        out += digits[(v >> 12) & 0xf];
++        out += digits[(v >> 8) & 0xf];
++        out += digits[(v >> 4) & 0xf];
++        out += digits[v & 0xf];
++    }
++
++private:
++    static constexpr size_t MaxSeenOffers = 4096;
++    static constexpr size_t MaxRecordLength = 16384 + 2048; // RFC 8446 5.2 upper bound
++
++    /// one direction of the handshake
++    struct Side {
++        std::vector<uint8_t> records; ///< unparsed record-layer bytes
++        std::vector<uint8_t> messages; ///< unparsed handshake-message bytes
++        size_t skipMessageBytes = 0; ///< bytes of an uninteresting message still to drop
++        size_t seen = 0; ///< total bytes fed
++        bool done = false;
++    };
++
++    /// bounds-checked reader over a byte range; any overrun sets bad
++    struct Reader {
++        const uint8_t *p;
++        size_t left;
++        bool bad = false;
++        Reader(const uint8_t *data, size_t len): p(data), left(len) {}
++        bool need(size_t n) { if (bad || left < n) { bad = true; return false; } return true; }
++        unsigned u8() { if (!need(1)) return 0; const unsigned v = p[0]; ++p; --left; return v; }
++        unsigned u16() { if (!need(2)) return 0; const unsigned v = (p[0] << 8) | p[1]; p += 2; left -= 2; return v; }
++        size_t u24() { if (!need(3)) return 0; const size_t v = (size_t(p[0]) << 16) | (p[1] << 8) | p[2]; p += 3; left -= 3; return v; }
++        void skip(size_t n) { if (need(n)) { p += n; left -= n; } }
++        /// splits off the next n bytes as their own reader
++        Reader sub(size_t n) { Reader r(p, 0); if (need(n)) { r.left = n; p += n; left -= n; } else r.bad = true; return r; }
++    };
++
++    void feed(Side &side, bool fromClient, const uint8_t *buf, size_t len) {
++        side.seen += len;
++        if (side.seen > (fromClient ? MaxClientBytes : MaxServerBytes)) {
++            // a server that sent its ServerHello but no group yet still negotiated
++            finish(fromClient ? "cli_capped" : (serverHelloSeen_ ? "ok" : "srv_capped"));
++            return;
++        }
++        side.records.insert(side.records.end(), buf, buf + len);
++
++        size_t pos = 0;
++        while (!side.done && !ready_ && side.records.size() - pos >= 5) {
++            const uint8_t *rec = side.records.data() + pos;
++            const unsigned type = rec[0];
++            const size_t length = (size_t(rec[3]) << 8) | rec[4];
++            if (rec[1] != 0x03 || length > MaxRecordLength) {
++                finish(fromClient ? "cli_bad" : "srv_bad");
++                return;
++            }
++            if (side.records.size() - pos < 5 + length)
++                break; // wait for the rest of this record
++            const uint8_t *fragment = rec + 5;
++            pos += 5 + length;
++
++            if (type == 0x16) { // handshake
++                addMessageBytes(side, fragment, length);
++                parseMessages(side, fromClient);
++            } else if (type == 0x15) { // plaintext alert
++                const unsigned description = length >= 2 ? fragment[1] : 0;
++                std::string what = fromClient ? "alert_cli:" : "alert_srv:";
++                what += std::to_string(description);
++                finish(what.c_str());
++                return;
++            } else if (type == 0x14) { // change_cipher_spec
++                // TLS 1.2: the server sends it right after ServerHello when resuming.
++                // TLS 1.3 "middlebox compatibility" CCS records carry no information.
++                if (!fromClient && serverHelloSeen_ && !tls13_) {
++                    resumed_ = true;
++                    serverDone();
++                    return;
++                }
++            } else { // application data or anything else: the plaintext handshake is over
++                if (fromClient) {
++                    side.done = true; // nothing more to learn from the client
++                } else {
++                    finish(serverHelloSeen_ ? "ok" : "srv_bad");
++                    return;
++                }
++            }
++        }
++        if (ready_)
++            return; // finish() released the buffers
++        side.records.erase(side.records.begin(), side.records.begin() + pos);
++    }
++
++    void addMessageBytes(Side &side, const uint8_t *data, size_t length) {
++        if (side.skipMessageBytes) {
++            const size_t drop = std::min(side.skipMessageBytes, length);
++            side.skipMessageBytes -= drop;
++            data += drop;
++            length -= drop;
++        }
++        side.messages.insert(side.messages.end(), data, data + length);
++    }
++
++    void parseMessages(Side &side, bool fromClient) {
++        size_t pos = 0;
++        while (!side.done && !ready_ && !side.skipMessageBytes && side.messages.size() - pos >= 4) {
++            const uint8_t *msg = side.messages.data() + pos;
++            const unsigned type = msg[0];
++            const size_t length = (size_t(msg[1]) << 16) | (size_t(msg[2]) << 8) | msg[3];
++            const size_t have = side.messages.size() - pos - 4;
++
++            const bool wanted = fromClient ? type == 1 : (type == 2 || type == 12 || type == 14);
++            if (!wanted) {
++                // drop uninteresting messages (e.g., a large Certificate) without buffering them
++                if (have >= length) {
++                    pos += 4 + length;
++                } else {
++                    side.skipMessageBytes = length - have;
++                    pos = side.messages.size();
++                }
++                continue;
++            }
++            if (have < length)
++                break; // wait for the rest of this message
++            Reader body(msg + 4, length);
++            pos += 4 + length;
++
++            if (fromClient) {
++                parseClientHello(body);
++                side.done = true;
++                if (!clientParsed_) {
++                    finish("cli_bad");
++                    return;
++                }
++            } else if (type == 2) {
++                parseServerHello(body);
++            } else if (type == 12) {
++                parseServerKeyExchange(body);
++                serverDone();
++            } else { // ServerHelloDone without ServerKeyExchange (e.g., RSA key transport)
++                serverDone();
++            }
++        }
++        if (ready_)
++            return; // finish() released the buffers
++        side.messages.erase(side.messages.begin(), side.messages.begin() + pos);
++    }
++
++    void parseClientHello(Reader &r) {
++        std::vector<uint16_t> versions, ciphers, groups, keyShares;
++        const uint16_t legacyVersion = r.u16();
++        r.skip(32); // random
++        r.skip(r.u8()); // legacy_session_id
++        Reader cipherList = r.sub(r.u16());
++        while (cipherList.left >= 2) {
++            const uint16_t c = cipherList.u16();
++            if (!IsGrease(c))
++                ciphers.push_back(c);
++        }
++        r.skip(r.u8()); // legacy_compression_methods
++        if (r.left >= 2) {
++            Reader extensions = r.sub(r.u16());
++            while (!extensions.bad && extensions.left >= 4) {
++                const unsigned type = extensions.u16();
++                Reader ext = extensions.sub(extensions.u16());
++                if (type == 0x002b) { // supported_versions
++                    Reader list = ext.sub(ext.u8());
++                    while (list.left >= 2) {
++                        const uint16_t v = list.u16();
++                        if (!IsGrease(v))
++                            versions.push_back(v);
++                    }
++                } else if (type == 0x000a) { // supported_groups
++                    Reader list = ext.sub(ext.u16());
++                    while (list.left >= 2) {
++                        const uint16_t g = list.u16();
++                        if (!IsGrease(g))
++                            groups.push_back(g);
++                    }
++                } else if (type == 0x0033) { // key_share: only the group IDs, never the keys
++                    Reader list = ext.sub(ext.u16());
++                    while (!list.bad && list.left >= 4) {
++                        const uint16_t g = list.u16();
++                        list.skip(list.u16());
++                        if (!IsGrease(g))
++                            keyShares.push_back(g);
++                    }
++                }
++            }
++            if (extensions.bad)
++                return;
++        }
++        if (r.bad)
++            return;
++        if (versions.empty())
++            versions.push_back(legacyVersion);
++
++        offer_.clear();
++        appendList(offer_, "v=", versions);
++        appendList(offer_, ";c=", ciphers);
++        appendList(offer_, ";g=", groups);
++        appendList(offer_, ";ks=", keyShares);
++        fingerprint_ = Fnv1a(offer_);
++        clientParsed_ = true;
++    }
++
++    void parseServerHello(Reader &r) {
++        static const uint8_t HelloRetryRequestRandom[32] = { // RFC 8446 4.1.3
++            0xCF, 0x21, 0xAD, 0x74, 0xE5, 0x9A, 0x61, 0x11, 0xBE, 0x1D, 0x8C, 0x02, 0x1E, 0x65, 0xB8, 0x91,
++            0xC2, 0xA2, 0x11, 0x16, 0x7A, 0xBB, 0x8C, 0x5E, 0x07, 0x9E, 0x09, 0xE2, 0xC8, 0xA8, 0x33, 0x9C
++        };
++        uint16_t version = r.u16();
++        if (!r.need(32)) {
++            finish("srv_bad");
++            return;
++        }
++        const bool isHrr = std::equal(r.p, r.p + 32, HelloRetryRequestRandom);
++        r.skip(32);
++        r.skip(r.u8()); // legacy_session_id_echo
++        const uint16_t cipher = r.u16();
++        r.skip(1); // legacy_compression_method
++        uint16_t group = 0;
++        bool psk = false;
++        if (r.left >= 2) {
++            Reader extensions = r.sub(r.u16());
++            while (!extensions.bad && extensions.left >= 4) {
++                const unsigned type = extensions.u16();
++                Reader ext = extensions.sub(extensions.u16());
++                if (type == 0x002b && ext.left >= 2)
++                    version = ext.u16();
++                else if (type == 0x0033 && ext.left >= 2)
++                    group = ext.u16(); // ServerHello: KeyShareEntry; HRR: selected_group
++                else if (type == 0x0029)
++                    psk = true; // pre_shared_key
++            }
++            if (extensions.bad)
++                r.bad = true;
++        }
++        if (r.bad) {
++            finish("srv_bad");
++            return;
++        }
++        if (isHrr) {
++            hrr_ = true; // the real ServerHello comes after the client's second hello
++            return;
++        }
++        serverHelloSeen_ = true;
++        version_ = version;
++        cipher_ = cipher;
++        tls13_ = version >= 0x0304;
++        if (tls13_) {
++            group_ = group;
++            resumed_ = psk;
++            serverDone(); // the rest of the TLS 1.3 server flight is encrypted
++        }
++        // TLS 1.2: the group comes in ServerKeyExchange
++    }
++
++    void parseServerKeyExchange(Reader &r) {
++        // ECDHE: ECParameters { curve_type named_curve(3), NamedCurve }
++        // DHE: explicit p/g parameters, which have no group code
++        if (r.u8() == 3 && !r.bad)
++            group_ = r.u16();
++    }
++
++    void serverDone() {
++        if (serverHelloSeen_)
++            finish("ok");
++    }
++
++    void finish(const char *outcome) {
++        if (ready_)
++            return;
++        ready_ = true;
++        summary_.clear();
++        if (!serverHelloSeen_ && !clientParsed_ && std::string(outcome) == "not_tls") {
++            summary_ = "o=not_tls";
++            releaseBuffers();
++            return;
++        }
++        summary_ += "v=";
++        appendCode(summary_, serverHelloSeen_, version_);
++        summary_ += ";c=";
++        appendCode(summary_, serverHelloSeen_, cipher_);
++        summary_ += ";g=";
++        appendCode(summary_, serverHelloSeen_ && group_, group_);
++        summary_ += ";pq=";
++        summary_ += (serverHelloSeen_ && group_) ? (IsPqGroup(group_) ? "1" : "0") : "-";
++        summary_ += ";hrr=";
++        summary_ += hrr_ ? "1" : "0";
++        summary_ += ";r=";
++        summary_ += serverHelloSeen_ ? (resumed_ ? "1" : "0") : "-";
++        summary_ += ";o=";
++        summary_ += outcome;
++        summary_ += ";fp=";
++        if (clientParsed_) {
++            static const char digits[] = "0123456789abcdef";
++            for (int shift = 44; shift >= 0; shift -= 4) // 48 bits, 12 hex digits
++                summary_ += digits[(fingerprint_ >> shift) & 0xf];
++        } else {
++            summary_ += "-";
++        }
++        releaseBuffers();
++    }
++
++    void releaseBuffers() {
++        for (Side *side: {&cli_, &srv_}) {
++            side->done = true;
++            std::vector<uint8_t>().swap(side->records);
++            std::vector<uint8_t>().swap(side->messages);
++        }
++    }
++
++    static void appendCode(std::string &out, bool known, uint16_t v) {
++        if (known)
++            AppendHex16(out, v);
++        else
++            out += "-";
++    }
++
++    static void appendList(std::string &out, const char *label, const std::vector<uint16_t> &codes) {
++        out += label;
++        if (codes.empty()) {
++            out += "-";
++            return;
++        }
++        for (size_t i = 0; i < codes.size(); ++i) {
++            if (i)
++                out += '.';
++            AppendHex16(out, codes[i]);
++        }
++    }
++
++    static uint64_t Fnv1a(const std::string &s) {
++        uint64_t h = 0xcbf29ce484222325ULL;
++        for (const unsigned char ch: s) {
++            h ^= ch;
++            h *= 0x100000001b3ULL;
++        }
++        return h;
++    }
++
++    /// per-process record of recently logged client offers (Squid workers are single-threaded)
++    static std::unordered_map<uint64_t, time_t> &SeenOffers() {
++        static std::unordered_map<uint64_t, time_t> seen;
++        return seen;
++    }
++
++    Side cli_, srv_;
++    bool started_ = false;
++    bool ready_ = false;
++    bool clientParsed_ = false;
++    bool serverHelloSeen_ = false;
++    bool tls13_ = false;
++    bool hrr_ = false;
++    bool resumed_ = false;
++    uint16_t version_ = 0;
++    uint16_t cipher_ = 0;
++    uint16_t group_ = 0;
++    uint64_t fingerprint_ = 0;
++    std::string offer_; ///< tls_offer value
++    std::string summary_; ///< tls_hs value
++};
++
++/// IANA code for an OpenSSL TLS group name, or 0 if unknown
++inline uint16_t
++TlsGroupCodeFromName(const char *name)
++{
++    if (!name)
++        return 0;
++    static const struct { const char *name; uint16_t code; } groups[] = {
++        {"secp256r1", 0x0017}, {"prime256v1", 0x0017}, {"P-256", 0x0017},
++        {"secp384r1", 0x0018}, {"P-384", 0x0018},
++        {"secp521r1", 0x0019}, {"P-521", 0x0019},
++        {"x25519", 0x001d}, {"x448", 0x001e},
++        {"ffdhe2048", 0x0100}, {"ffdhe3072", 0x0101}, {"ffdhe4096", 0x0102},
++        {"ffdhe6144", 0x0103}, {"ffdhe8192", 0x0104},
++        {"MLKEM512", 0x0200}, {"MLKEM768", 0x0201}, {"MLKEM1024", 0x0202},
++        {"SecP256r1MLKEM768", 0x11eb}, {"X25519MLKEM768", 0x11ec}, {"SecP384r1MLKEM1024", 0x11ed},
++    };
++    for (const auto &g: groups) {
++        const char *a = g.name;
++        const char *b = name;
++        while (*a && *b && (*a | 0x20) == (*b | 0x20)) {
++            ++a;
++            ++b;
++        }
++        if (!*a && !*b)
++            return g.code;
++    }
++    return 0;
++}
++
++} // namespace Security
++
++#endif /* SQUID_SRC_SECURITY_HANDSHAKETAP_H */
+--- a/src/security/PeerConnector.cc	2026-12-28 14:48:57
++++ b/src/security/PeerConnector.cc	2026-12-28 15:33:22
+@@ -24,6 +24,7 @@
+ #include "neighbors.h"
+ #include "pconn.h"
+ #include "security/Certificate.h"
++#include "security/HandshakeTap.h"
+ #include "security/Io.h"
+ #include "security/NegotiationHistory.h"
+ #include "security/PeerConnector.h"
+@@ -189,6 +190,54 @@
+     return true;
+ }
+ 
++#if USE_OPENSSL
++/// adds the tls_hs note for a TLS session that Squid itself negotiated with
++/// a server (e.g., GET https://... or a TLS cache_peer); see tls_handshake_parse
++static void
++NoteSquidBuiltHandshake(SSL *ssl, const HttpRequestPointer &request, const AccessLogEntryPointer &al)
++{
++    if (!ssl || !request)
++        return;
++    const bool ok = SSL_is_init_finished(ssl);
++    std::string hs("v=");
++    if (ok)
++        Security::HandshakeTap::AppendHex16(hs, static_cast<uint16_t>(SSL_version(ssl)));
++    else
++        hs += '-';
++    hs += ";c=";
++    const SSL_CIPHER *cipher = ok ? SSL_get_current_cipher(ssl) : nullptr;
++    if (cipher)
++        Security::HandshakeTap::AppendHex16(hs, static_cast<uint16_t>(SSL_CIPHER_get_protocol_id(cipher)));
++    else
++        hs += '-';
++    uint16_t group = 0;
++#if OPENSSL_VERSION_NUMBER >= 0x30200000L
++    if (ok)
++        group = Security::TlsGroupCodeFromName(SSL_get0_group_name(ssl));
++#endif
++    hs += ";g=";
++    if (group)
++        Security::HandshakeTap::AppendHex16(hs, group);
++    else
++        hs += '-';
++    hs += ";pq=";
++    hs += group ? (Security::HandshakeTap::IsPqGroup(group) ? "1" : "0") : "-";
++    hs += ";hrr=-;r=";
++    hs += ok ? (SSL_session_reused(ssl) ? "1" : "0") : "-";
++    hs += ok ? ";o=ok" : ";o=err";
++    hs += ";fp=squid";
++
++    const auto requestNotes = request->notes();
++    requestNotes->add("tls_hs", hs.c_str());
++    if (al) {
++        if (!al->notes)
++            al->notes = requestNotes;
++        else if (al->notes != requestNotes)
++            al->notes->add("tls_hs", hs.c_str());
++    }
++}
++#endif
++
+ void
+ Security::PeerConnector::recordNegotiationDetails()
+ {
+@@ -206,6 +255,9 @@
+     Ssl::ServerBio *bio = static_cast<Ssl::ServerBio *>(BIO_get_data(b));
+     if (const Security::TlsDetails::Pointer &details = bio->receivedHelloDetails())
+         serverConnection()->tlsNegotiations()->retrieveParsedInfo(details);
++
++    if (Config.onoff.tls_handshake_parse)
++        NoteSquidBuiltHandshake(session.get(), request, al);
+ #endif
+ }
+ 
+--- a/src/tunnel.cc	2026-12-28 14:48:57
++++ b/src/tunnel.cc	2026-12-28 15:19:04
+@@ -43,6 +43,7 @@
+ #include "ResolvedPeers.h"
+ #include "sbuf/SBuf.h"
+ #include "security/BlindPeerConnector.h"
++#include "security/HandshakeTap.h"
+ #include "SquidConfig.h"
+ #include "StatCounters.h"
+ #if USE_OPENSSL
+@@ -56,6 +57,7 @@
+ #endif
+ 
+ #include <climits>
++#include <memory>
+ #include <cerrno>
+ 
+ /**
+@@ -186,6 +188,13 @@
+ 
+     SBuf preReadClientData;
+     SBuf preReadServerData;
++
++    /// TLS handshake details for the access log (tls_handshake_parse on)
++    std::unique_ptr<Security::HandshakeTap> hsTap;
++    bool hsLogged = false; ///< whether the tls_hs note was already added
++    void tapBytes(const Connection &from, const char *buf, size_t len);
++    void tapEnd(const char *what);
++    void tapLog();
+     time_t startTime; ///< object creation time, before any peer selection/connection attempts
+     ResolvedPeersPointer destinations; ///< paths for forwarding the request
+     bool destinationsFound; ///< At least one candidate path found
+@@ -311,6 +320,8 @@
+ void
+ TunnelStateData::serverClosed()
+ {
++    if (Config.onoff.tls_handshake_parse && !hsLogged)
++        tapEnd("srv_closed");
+     server.noteClosure();
+ 
+     peeringTimer.stop();
+@@ -329,6 +340,8 @@
+ void
+ TunnelStateData::clientClosed()
+ {
++    if (Config.onoff.tls_handshake_parse && !hsLogged)
++        tapEnd("cli_closed");
+     client.noteClosure();
+     finishWritingAndDelete(server);
+ }
+@@ -675,6 +688,14 @@
+         commSetConnTimeout(to.conn, Config.Timeout.read, timeoutCall);
+     }
+ 
++    if (Config.onoff.tls_handshake_parse && !hsLogged && (errcode || len == 0)) {
++        const bool fromClient = &from == &client;
++        if (errcode)
++            tapEnd(xerrno == ECONNRESET ? (fromClient ? "cli_rst" : "srv_rst") : (fromClient ? "cli_err" : "srv_err"));
++        else
++            tapEnd(fromClient ? "cli_eof" : "srv_eof");
++    }
++
+     if (errcode)
+         from.error (xerrno);
+     else if (len == 0 || !Comm::IsConnOpen(to.conn)) {
+@@ -696,6 +717,8 @@
+ TunnelStateData::copy(size_t len, Connection &from, Connection &to, IOCB *completion)
+ {
+     debugs(26, 3, "Schedule Write");
++    if (Config.onoff.tls_handshake_parse && !hsLogged)
++        tapBytes(from, from.buf, len);
+     AsyncCall::Pointer call = commCbCall(5,5, "TunnelBlindCopyWriteHandler",
+                                          CommIoCbPtrFun(completion, this));
+     to.write(from.buf, len, call, nullptr);
+@@ -854,6 +877,8 @@
+     /* Temporary lock to protect our own feets (comm_close -> tunnelClientClosed -> Free) */
+     CbcPointer<TunnelStateData> safetyLock(tunnelState);
+ 
++    if (Config.onoff.tls_handshake_parse && !tunnelState->hsLogged)
++        tunnelState->tapEnd("timeout");
+     tunnelState->closeConnections();
+ }
+ 
+@@ -927,6 +952,55 @@
+     AsyncCall::Pointer call = commCbCall(5,4, "TunnelBlindCopyReadHandler",
+                                          CommIoCbPtrFun(completion, this));
+     comm_read(from.conn, from.buf, bw, call);
++}
++
++void
++TunnelStateData::tapBytes(const Connection &from, const char *buf, size_t len)
++{
++    if (!hsTap)
++        hsTap = std::make_unique<Security::HandshakeTap>();
++    hsTap->noteBytes(&from == &client, buf, len);
++    if (hsTap->ready())
++        tapLog();
++}
++
++void
++TunnelStateData::tapEnd(const char *what)
++{
++    if (!hsTap)
++        return; // nothing was relayed yet; nothing to say about TLS
++    hsTap->noteEnd(what);
++    tapLog();
++}
++
++/// adds the tls_hs (and, once per client offer per hour, tls_offer) notes
++/// for the access log and frees the parser
++void
++TunnelStateData::tapLog()
++{
++    if (hsLogged || !hsTap || !hsTap->ready())
++        return;
++    hsLogged = true;
++    const auto offer = hsTap->offerIfNew(squid_curtime);
++    const auto addNotes = [&](NotePairs &notes) {
++        notes.add("tls_hs", hsTap->summary().c_str());
++        if (!offer.empty())
++            notes.add("tls_offer", offer.c_str());
++    };
++    if (request) {
++        const auto requestNotes = request->notes();
++        addNotes(*requestNotes);
++        if (al) {
++            if (!al->notes)
++                al->notes = requestNotes;
++            else if (al->notes != requestNotes)
++                addNotes(*al->notes);
++        }
++    } else if (al && al->notes) {
++        addNotes(*al->notes);
++    }
++    debugs(26, 3, "tls_hs=" << hsTap->summary());
++    hsTap.reset();
+ }
+ 
+ void

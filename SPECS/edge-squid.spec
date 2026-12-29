@@ -5,7 +5,7 @@
 
 Name:     edge-squid
 Version:  7.8
-Release:  1%{?dist}
+Release:  3%{?dist}
 Summary:  The Squid proxy caching server
 Epoch:    7
 # See CREDITS for breakdown of non GPLv2+ code
@@ -43,6 +43,10 @@ Patch304: squid-5.9-ip-cache-lookup.patch
 # Fix ERR_INVALID_URL for relative URI (GET / with Host) and CONNECT host without port (Squid 7.x)
 Patch305: squid-7-connect-default-https-port.patch
 Patch306: squid-7.3-ipv6-first-dns-query.patch
+# Note ACLs: skip re-splitting note values that have no delimiter (no Entry copies per check)
+Patch307: squid-7.8-note-acl-no-split.patch
+# tls_handshake_parse: log TLS version, cipher, group, PQ, outcome and client offer (TD-0355508)
+Patch308: squid-7.8-tls-handshake-telemetry.patch
 
 Requires: bash >= 2.0
 Requires(pre): shadow-utils
@@ -107,6 +111,8 @@ lookup program (dnsserver), a program for retrieving FTP data
 %patch 304 -p1 -b .ip-cache-lookup.patch
 %patch 305 -p1 -b .connect-default-https-port.patch
 %patch 306 -p1 -b .ipv6-first-dns-query
+%patch 307 -p1 -b .note-acl-no-split
+%patch 308 -p1 -b .tls-handshake-telemetry
 
 
 %build
@@ -301,6 +307,13 @@ fi
 
 
 %changelog
+* Mon Dec 28 2026 Damodhar Kavali <dkavali@salesforce.com> - 7:7.8-3
+- Add Patch308: tls_handshake_parse directive (default off) adds tls_hs and
+  tls_offer notes with TLS handshake details for tunnels and squid-built TLS
+
+* Mon Dec 28 2026 Damodhar Kavali <dkavali@salesforce.com> - 7:7.8-2
+- Add Patch307: note ACLs skip re-splitting note values that have no delimiter
+
 * Sun Nov 22 2026 Ashish Vishal <avishal@salesforce.com> - 7:7.8-1
 - Upgrade to squid 7.8 (W-24955394)
 - Carry forward Patch306 (IPv6-first DNS query), applies cleanly to 7.8
