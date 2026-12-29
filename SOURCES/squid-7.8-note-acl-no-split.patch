@@ -1,0 +1,18 @@
+--- a/src/Notes.cc	2026-04-20 14:11:18
++++ b/src/Notes.cc	2026-12-28 11:02:29
+@@ -350,7 +350,14 @@
+ const NotePairs::Entries &
+ NotePairs::expandListEntries(const CharacterSet *delimiters) const
+ {
+-    if (delimiters) {
++    // Splitting a value that has no delimiter gives back the same name and value, so the
++    // copy is only needed when some value has one. Note ACLs call this on every check, and
++    // the copy costs a new Entry (and a new CharacterSet) per note each time.
++    const auto needsSplit = delimiters && std::any_of(entries.begin(), entries.end(),
++    [delimiters](const Entry::Pointer &entry) {
++        return entry->value().findFirstOf(*delimiters) != SBuf::npos;
++    });
++    if (needsSplit) {
+         static NotePairs::Entries expandedEntries;
+         expandedEntries.clear();
+         for (const auto &entry: entries)
